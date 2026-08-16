@@ -2265,33 +2265,35 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // Written straight to the server rather than through cmd_batch, for the
         // same reason Ctrl+Break is below: cmd_batch is cleared every iteration
         // and only flushed when a key event was handled. Dictation produces no
-        // key events at all — the user is holding one key and talking — so
-        // every partial went into the batch and was thrown away one iteration
-        // later. The daemon had the words the whole time; the pane never did.
+        // key events at all — the user holds one key and talks.
         //
-        // Both kinds of edit go out as raw bytes. A rub is 0x7f (DEL) per
-        // character — characters, not bytes, or an em dash would eat three of
-        // the user's own — and typed text is its UTF-8, which sidesteps every
-        // quoting rule send-text would impose on a transcript.
+        // `send-text` and `send-key bspace` are what the server actually
+        // implements. The first version of this sent `send-key-raw`, which the
+        // client uses in one Windows branch but the server has never had a
+        // handler for — so every word was written to the socket, accepted, and
+        // dropped on the floor. The daemon had the transcript, the client sent
+        // it, and the pane stayed empty.
         if let Some(v) = voice.as_ref() {
             let mut spoke = false;
             for edit in v.take_edits() {
                 let cmd = match edit {
-                    crate::voice::Edit::Rub(n) => {
-                        format!("send-key-raw {}
-", "7f".repeat(n))
+                    // One key per character. A rub is only ever a few characters —
+                    // the recogniser revises the tail of a phrase, not the whole line.
+                    // "backspace", not "bspace": the passthrough key table takes the long name
+                    // only, and an unrecognised name falls through to a catch-all that does
+                    // nothing whatsoever. Typing landed, erasing silently did not, and the pane
+                    // read "SimIM7600" — every correction appended instead of replacing.
+                    crate::voice::Edit::Rub(n) => "send-key backspace\n".repeat(n),
+                    crate::voice::Edit::Type(text) => {
+                        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+                        format!("send-text \"{escaped}\"\n")
                     }
-                    crate::voice::Edit::Type(text) => format!(
-                        "send-key-raw {}
-",
-                        text.as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>()
-                    ),
                 };
                 if input_log_enabled() {
                     input_log("voice", &format!("→ {}", cmd.trim()));
                 }
                 if writer.write_all(cmd.as_bytes()).is_err() {
-                    break; // connection lost; the phrase is gone with it
+                    break; // connection lost; the phrase goes with it
                 }
                 spoke = true;
             }

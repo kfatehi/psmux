@@ -149,8 +149,13 @@ impl Voice {
         let ledger = Arc::clone(&self.ledger);
         let settled = Arc::clone(&self.settled);
 
+        // A recorded phrase can stand in for the microphone, which is what lets the whole live
+        // path — start, the reader thread, the ledger, take_edits — be exercised without a person
+        // holding a key. The client calls exactly these functions.
+        let recorded = std::env::var("PSMUX_VOICE_FILE").ok().and_then(|p| std::fs::read(p).ok());
+
         thread::spawn(move || {
-            if let Err(err) = run_phrase(&url, token.as_deref(), &status, &holding, &ledger, &settled) {
+            if let Err(err) = run_phrase_with(&url, token.as_deref(), &status, &holding, &ledger, &settled, recorded) {
                 if let Ok(mut s) = status.lock() {
                     s.listening = false;
                     s.error = Some(err.clone());
@@ -222,26 +227,26 @@ pub fn selftest(path: &str) -> i32 {
         }
     };
 
-    let status = Arc::new(Mutex::new(VoiceStatus::default()));
-    let ledger = Arc::new(Mutex::new(Ledger::default()));
-    let settled = Arc::new(AtomicBool::new(false));
-    let holding = Arc::new(AtomicBool::new(true));
-
     println!("daemon: {url}");
     println!("audio:  {} bytes ({:.1}s at 16k)", audio.len(), audio.len() as f32 / 32_000.0);
 
-    let (l, st, ho) = (Arc::clone(&ledger), Arc::clone(&settled), Arc::clone(&holding));
-    let status_bg = Arc::clone(&status);
-    let url_bg = url.clone();
-    let handle = thread::spawn(move || {
-        run_phrase_with(&url_bg, None, &status_bg, &ho, &l, &st, Some(audio))
-    });
+    // Drive the same calls the input loop makes — start(), take_edits(), stop() — with the file
+    // standing in for the microphone. Testing the internals proved the wire and still let a broken
+    // public path ship, so this one goes through the front door.
+    std::env::set_var("PSMUX_VOICE", "on");
+    let mut voice = match Voice::from_env() {
+        Some(v) => v,
+        None => {
+            eprintln!("voice is disabled");
+            return 1;
+        }
+    };
+    voice.start();
 
-    // Drain edits the way the input loop does, so what is printed is what would be typed.
     let mut typed = String::new();
     let deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < deadline {
-        let edits: Vec<Edit> = ledger.lock().map(|mut l| std::mem::take(&mut l.queue)).unwrap_or_default();
+        let edits = voice.take_edits();
         for edit in edits {
             match edit {
                 Edit::Rub(n) => {
@@ -254,18 +259,16 @@ pub fn selftest(path: &str) -> i32 {
                 }
             }
         }
-        if settled.load(Ordering::SeqCst) {
+        if voice.is_settled() {
             break;
         }
         thread::sleep(Duration::from_millis(50));
     }
+    voice.stop();
 
-    let _ = handle.join();
-    if let Ok(s) = status.lock() {
-        if let Some(err) = &s.error {
-            eprintln!("error: {err}");
-            return 1;
-        }
+    if let Some(err) = voice.status().error {
+        eprintln!("error: {err}");
+        return 1;
     }
     println!("
 final: {typed}");
