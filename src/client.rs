@@ -2262,25 +2262,42 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // Drained here rather than pushed from the audio thread: typing into a
         // pane happens on the thread that owns it, and nowhere else.
         //
+        // Written straight to the server rather than through cmd_batch, for the
+        // same reason Ctrl+Break is below: cmd_batch is cleared every iteration
+        // and only flushed when a key event was handled. Dictation produces no
+        // key events at all — the user is holding one key and talking — so
+        // every partial went into the batch and was thrown away one iteration
+        // later. The daemon had the words the whole time; the pane never did.
+        //
         // Both kinds of edit go out as raw bytes. A rub is 0x7f (DEL) per
         // character — characters, not bytes, or an em dash would eat three of
         // the user's own — and typed text is its UTF-8, which sidesteps every
         // quoting rule send-text would impose on a transcript.
         if let Some(v) = voice.as_ref() {
+            let mut spoke = false;
             for edit in v.take_edits() {
-                match edit {
+                let cmd = match edit {
                     crate::voice::Edit::Rub(n) => {
-                        cmd_batch.push(format!("send-key-raw {}
-", "7f".repeat(n)));
+                        format!("send-key-raw {}
+", "7f".repeat(n))
                     }
-                    crate::voice::Edit::Type(text) => {
-                        cmd_batch.push(format!(
-                            "send-key-raw {}
+                    crate::voice::Edit::Type(text) => format!(
+                        "send-key-raw {}
 ",
-                            text.as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>()
-                        ));
-                    }
+                        text.as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+                    ),
+                };
+                if input_log_enabled() {
+                    input_log("voice", &format!("→ {}", cmd.trim()));
                 }
+                if writer.write_all(cmd.as_bytes()).is_err() {
+                    break; // connection lost; the phrase is gone with it
+                }
+                spoke = true;
+            }
+            if spoke {
+                let _ = writer.flush(); // the words are wanted now, not next frame
+                force_dump = true; // and the pane should redraw showing them
             }
         }
 
