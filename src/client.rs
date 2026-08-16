@@ -2019,6 +2019,29 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     }
 
     let mut cmd_batch: Vec<String> = Vec::new();
+
+    // ── Push-to-talk ──────────────────────────────────────────────────
+    // Hold the key, speak, release. Enabled by PSMUX_VOICE=on; the key is
+    // PSMUX_VOICE_KEY (default F9) and must be one a pane never needs, since it
+    // is swallowed rather than forwarded.
+    //
+    // This belongs in the client and nowhere else: a Windows console reports key
+    // *release*, which no POSIX terminal does, and the loop already knows which
+    // pane the key was pressed in — so the words cannot land in the wrong place.
+    let mut voice = crate::voice::Voice::from_env();
+    let voice_key: Option<KeyCode> = std::env::var("PSMUX_VOICE_KEY")
+        .ok()
+        .as_deref()
+        .or(Some("F9"))
+        .and_then(|name| match name.trim().to_ascii_uppercase().as_str() {
+            "F1" => Some(KeyCode::F(1)), "F2" => Some(KeyCode::F(2)), "F3" => Some(KeyCode::F(3)),
+            "F4" => Some(KeyCode::F(4)), "F5" => Some(KeyCode::F(5)), "F6" => Some(KeyCode::F(6)),
+            "F7" => Some(KeyCode::F(7)), "F8" => Some(KeyCode::F(8)), "F9" => Some(KeyCode::F(9)),
+            "F10" => Some(KeyCode::F(10)), "F11" => Some(KeyCode::F(11)), "F12" => Some(KeyCode::F(12)),
+            "INSERT" => Some(KeyCode::Insert),
+            "SCROLLLOCK" => Some(KeyCode::ScrollLock),
+            _ => None,
+        });
     let mut dump_buf = String::new();
     let mut prev_dump_buf = String::new();
     let mut last_key_send_time: Option<Instant> = None;
@@ -2235,6 +2258,32 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
 
         cmd_batch.clear();
 
+        // ── Dictated words → the pane, as they are spoken ──────────────
+        // Drained here rather than pushed from the audio thread: typing into a
+        // pane happens on the thread that owns it, and nowhere else.
+        //
+        // Both kinds of edit go out as raw bytes. A rub is 0x7f (DEL) per
+        // character — characters, not bytes, or an em dash would eat three of
+        // the user's own — and typed text is its UTF-8, which sidesteps every
+        // quoting rule send-text would impose on a transcript.
+        if let Some(v) = voice.as_ref() {
+            for edit in v.take_edits() {
+                match edit {
+                    crate::voice::Edit::Rub(n) => {
+                        cmd_batch.push(format!("send-key-raw {}
+", "7f".repeat(n)));
+                    }
+                    crate::voice::Edit::Type(text) => {
+                        cmd_batch.push(format!(
+                            "send-key-raw {}
+",
+                            text.as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>()
+                        ));
+                    }
+                }
+            }
+        }
+
         // ── Ctrl+Break signal → forward to pane (issue #454) ───────────
         // A trapped Ctrl+Break console signal can't come through the key loop,
         // so drain it here and relay it to the active pane's foreground process.
@@ -2448,6 +2497,31 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     encoded.iter().map(|b| format!("{:02x}", b)).collect::<String>()));
                             }
                         }
+                    }
+                    // ── Push-to-talk: down opens the microphone, up closes it ──
+                    // Repeat is folded into Press: a held key repeats, and starting is idempotent.
+                    Event::Key(key)
+                        if voice.is_some()
+                            && voice_key.map_or(false, |k| key.code == k)
+                            && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                    {
+                        if let Some(v) = voice.as_mut() { v.start(); }
+                    }
+                    Event::Key(key)
+                        if voice.is_some()
+                            && voice_key.map_or(false, |k| key.code == k)
+                            && key.kind == KeyEventKind::Release =>
+                    {
+                        if let Some(v) = voice.as_mut() { v.stop(); }
+                    }
+                    // Escape while dictating takes the sentence back rather than leaving half of
+                    // it in the prompt. The key still reaches the pane afterwards on a later press.
+                    Event::Key(key)
+                        if key.code == KeyCode::Esc
+                            && key.kind == KeyEventKind::Press
+                            && voice.as_ref().map_or(false, |v| v.is_listening()) =>
+                    {
+                        if let Some(v) = voice.as_mut() { v.cancel(); }
                     }
                     Event::Key(mut key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => {
                         // Fold NUL onto C-Space before anything looks at the key.
