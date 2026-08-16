@@ -206,6 +206,72 @@ impl Voice {
     }
 }
 
+/// Run one phrase from a recorded file and print the edits it would make.
+///
+/// `psmux voice-selftest <file.pcm>` — 16 kHz mono s16le in, the stream of rubs and typings out.
+/// It exercises everything the held key does except the microphone and the key itself: the socket,
+/// the chunked upload, the NDJSON parse, and the ledger's mind-changing. When dictation misbehaves,
+/// this says whether the fault is in the audio or in the wire.
+pub fn selftest(path: &str) -> i32 {
+    let url = std::env::var("CCV_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
+    let audio = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            eprintln!("cannot read {path}: {err}");
+            return 1;
+        }
+    };
+
+    let status = Arc::new(Mutex::new(VoiceStatus::default()));
+    let ledger = Arc::new(Mutex::new(Ledger::default()));
+    let settled = Arc::new(AtomicBool::new(false));
+    let holding = Arc::new(AtomicBool::new(true));
+
+    println!("daemon: {url}");
+    println!("audio:  {} bytes ({:.1}s at 16k)", audio.len(), audio.len() as f32 / 32_000.0);
+
+    let (l, st, ho) = (Arc::clone(&ledger), Arc::clone(&settled), Arc::clone(&holding));
+    let status_bg = Arc::clone(&status);
+    let url_bg = url.clone();
+    let handle = thread::spawn(move || {
+        run_phrase_with(&url_bg, None, &status_bg, &ho, &l, &st, Some(audio))
+    });
+
+    // Drain edits the way the input loop does, so what is printed is what would be typed.
+    let mut typed = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let edits: Vec<Edit> = ledger.lock().map(|mut l| std::mem::take(&mut l.queue)).unwrap_or_default();
+        for edit in edits {
+            match edit {
+                Edit::Rub(n) => {
+                    for _ in 0..n { typed.pop(); }
+                    println!("  rub {n:>3}  -> {typed}");
+                }
+                Edit::Type(text) => {
+                    typed.push_str(&text);
+                    println!("  type      -> {typed}");
+                }
+            }
+        }
+        if settled.load(Ordering::SeqCst) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = handle.join();
+    if let Ok(s) = status.lock() {
+        if let Some(err) = &s.error {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    }
+    println!("
+final: {typed}");
+    if typed.trim().is_empty() { 1 } else { 0 }
+}
+
 /// One phrase, start to finish: microphone open, audio out, text back.
 fn run_phrase(
     url: &str,
@@ -214,6 +280,18 @@ fn run_phrase(
     holding: &Arc<AtomicBool>,
     ledger: &Arc<Mutex<Ledger>>,
     settled: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    run_phrase_with(url, token, status, holding, ledger, settled, None)
+}
+
+fn run_phrase_with(
+    url: &str,
+    token: Option<&str>,
+    status: &Arc<Mutex<VoiceStatus>>,
+    holding: &Arc<AtomicBool>,
+    ledger: &Arc<Mutex<Ledger>>,
+    settled: &Arc<AtomicBool>,
+    recorded: Option<Vec<u8>>,
 ) -> Result<(), String> {
     let (host, port, path) = split_url(url)?;
 
@@ -291,7 +369,17 @@ fn run_phrase(
         settled_rx.store(true, Ordering::SeqCst);
     });
 
-    stream_microphone(&mut writer, holding)?;
+    match recorded {
+        // Paced at roughly real time: the recogniser's endpoint detection is listening for a
+        // pause, and a file poured in at disk speed is a different signal entirely.
+        Some(pcm) => {
+            for frame in pcm.chunks(3200) {
+                write_chunk(&mut writer, frame)?;
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        None => stream_microphone(&mut writer, holding)?,
+    }
 
     // Zero-length chunk: "that is all the audio". The daemon then waits for the recogniser's tail
     // before answering, which is why release-to-text is not instant.

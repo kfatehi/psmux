@@ -418,6 +418,16 @@ fn probe_session_alive(session_name: &str) -> bool {
 }
 
 fn main() {
+    // Voice self-test: one recorded phrase through the real socket and ledger, printing what it
+    // would type. Diagnoses the wire without needing a microphone or a held key.
+    {
+        let args: Vec<String> = std::env::args().collect();
+        if args.get(1).map(|a| a.as_str()) == Some("voice-selftest") {
+            let path = args.get(2).cloned().unwrap_or_default();
+            std::process::exit(crate::voice::selftest(&path));
+        }
+    }
+
     if let Err(e) = run_main() {
         // Print a user-friendly error message instead of Rust's Debug format
         // which shows "Error: Custom { kind: Other, error: \"...\" }"  (fixes #47)
