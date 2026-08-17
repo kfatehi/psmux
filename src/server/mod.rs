@@ -2157,6 +2157,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     // #451: append status-bar style options dropped in the
                     // app.rs->client.rs modularization.
                     helpers::append_extra_style_json(&mut combined_buf, &app);
+                    helpers::append_voice_json(&mut combined_buf, &app);
                     // Issue #7 batch D: dump-state's JSON never identified which
                     // session it belonged to (no consumer could tell two
                     // sessions' dump-state responses apart without a separate
@@ -3921,6 +3922,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                             "mouse-selection" => { app.mouse_selection = true; }
                             "paste-detection" => { app.paste_detection = true; }
                             "choose-tree-preview" => { app.choose_tree_preview = false; }
+                            "voice" => { app.voice = true; }
+                            "voice-key" => { app.voice_key = "space".to_string(); }
+                            "voice-hold-time" => { app.voice_hold_time_ms = 250; }
+                            "voice-url" => { app.voice_url = String::new(); }
                             "escape-time" => { app.escape_time_ms = 500; }
                             "history-limit" => { app.history_limit = 2000; }
                             "alternate-screen" => { app.allow_alternate_screen = true; }
@@ -4010,6 +4015,10 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
                     output.push_str(&format!("mouse-selection {}\n", if app.mouse_selection { "on" } else { "off" }));
                     output.push_str(&format!("paste-detection {}\n", if app.paste_detection { "on" } else { "off" }));
                     output.push_str(&format!("choose-tree-preview {}\n", if app.choose_tree_preview { "on" } else { "off" }));
+                    output.push_str(&format!("voice {}\n", if app.voice { "on" } else { "off" }));
+                    output.push_str(&format!("voice-key {}\n", app.voice_key));
+                    output.push_str(&format!("voice-hold-time {}\n", app.voice_hold_time_ms));
+                    output.push_str(&format!("voice-url \"{}\"\n", app.voice_url));
                     output.push_str(&format!("status {}\n", if app.status_visible { "on" } else { "off" }));
                     output.push_str(&format!("status-position {}\n", app.status_position));
                     output.push_str(&format!("status-left \"{}\"\n", app.status_left));
@@ -5949,6 +5958,7 @@ pub fn run_server(session_name: String, socket_name: Option<String>, initial_com
             // #451: append status-bar style options dropped in the
             // app.rs->client.rs modularization.
             helpers::append_extra_style_json(&mut combined_buf, &app);
+            helpers::append_voice_json(&mut combined_buf, &app);
             // Inject overlay state (popup, menu, confirm, display_panes)
             {
                 // Inject clock_colour if set

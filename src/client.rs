@@ -1742,6 +1742,9 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     fn default_paste_detection() -> bool { true }
     fn default_mouse_selection() -> bool { true }
     fn default_scroll_enter_copy_mode() -> bool { true }
+    fn default_voice() -> bool { true }
+    fn default_voice_key() -> String { "space".to_string() }
+    fn default_voice_hold_time() -> u64 { 250 }
 
     /// A single key binding synced from the server.
     #[derive(serde::Deserialize, Clone, Debug)]
@@ -1885,6 +1888,18 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         /// choose-tree pickers open with the live preview pane visible.
         #[serde(default)]
         choose_tree_preview: bool,
+        /// Push-to-talk options (mirrors of the server-side AppState fields).
+        /// The defaults are repeated here rather than inherited, because a
+        /// client talking to an older server gets no field at all and must
+        /// still behave as though the option were at its default.
+        #[serde(default = "default_voice")]
+        voice: bool,
+        #[serde(default = "default_voice_key")]
+        voice_key: String,
+        #[serde(default = "default_voice_hold_time")]
+        voice_hold_time: u64,
+        #[serde(default)]
+        voice_url: String,
         /// status-left-length (max display width for left status)
         #[serde(default = "default_status_left_length")]
         status_left_length: usize,
@@ -2021,27 +2036,62 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
     let mut cmd_batch: Vec<String> = Vec::new();
 
     // ── Push-to-talk ──────────────────────────────────────────────────
-    // Hold the key, speak, release. Enabled by PSMUX_VOICE=on; the key is
-    // PSMUX_VOICE_KEY (default F9) and must be one a pane never needs, since it
-    // is swallowed rather than forwarded.
+    // Hold the key, speak, release, and the words appear in the pane you were in.
     //
     // This belongs in the client and nowhere else: a Windows console reports key
     // *release*, which no POSIX terminal does, and the loop already knows which
     // pane the key was pressed in — so the words cannot land in the wrong place.
-    let mut voice = crate::voice::Voice::from_env();
-    let voice_key: Option<KeyCode> = std::env::var("PSMUX_VOICE_KEY")
-        .ok()
-        .as_deref()
-        .or(Some("F9"))
-        .and_then(|name| match name.trim().to_ascii_uppercase().as_str() {
-            "F1" => Some(KeyCode::F(1)), "F2" => Some(KeyCode::F(2)), "F3" => Some(KeyCode::F(3)),
-            "F4" => Some(KeyCode::F(4)), "F5" => Some(KeyCode::F(5)), "F6" => Some(KeyCode::F(6)),
-            "F7" => Some(KeyCode::F(7)), "F8" => Some(KeyCode::F(8)), "F9" => Some(KeyCode::F(9)),
-            "F10" => Some(KeyCode::F(10)), "F11" => Some(KeyCode::F(11)), "F12" => Some(KeyCode::F(12)),
-            "INSERT" => Some(KeyCode::Insert),
-            "SCROLLLOCK" => Some(KeyCode::ScrollLock),
-            _ => None,
-        });
+    //
+    // Configured by `voice`, `voice-key`, `voice-hold-time` and `voice-url` in the config file —
+    // not by the environment, so a session that has it has it, with nothing to remember and
+    // nothing to export. The options are the server's, so they arrive with the first frame and
+    // are applied below; until then there is no voice, which costs nothing because a key held
+    // before the session has drawn is not a real case.
+    let mut voice: Option<crate::voice::Voice> = None;
+    let mut voice_url_applied = String::new();
+    let mut voice_key: Option<KeyCode> = None;
+
+    // ── Space as the talk key ─────────────────────────────────────────
+    // The tap-or-hold decision lives in `voice::SpaceTalk`, where it can be tested; this side
+    // only carries out the verdict. Windows only, and not from taste: without a key release there
+    // is no way to tell a hold from a tap that never ends, and the microphone would stay open
+    // until the 120-second cutoff.
+    let mut space_talk: Option<crate::voice::SpaceTalk> = None;
+    // Newest-last history of microphone levels, drawn as a waveform on the status line. Sampled
+    // every 50ms, so this is 1.2 seconds of speech — about a phrase, which is the span that has to
+    // be legible for the meter to say anything more than "on".
+    const VOICE_METER_CELLS: usize = 24;
+    let mut voice_levels: std::collections::VecDeque<f32> = std::collections::VecDeque::new();
+    let mut last_voice_tick = Instant::now();
+
+    // Carry out a SpaceTalk verdict. A withheld space is typed by exactly the route the key
+    // handler would have used, so paste detection and ordering are unaffected.
+    macro_rules! apply_space_action {
+        ($action:expr) => {
+            match $action {
+                crate::voice::SpaceAction::Wait => {}
+                crate::voice::SpaceAction::TypeSpace => {
+                    #[cfg(windows)]
+                    {
+                        paste_pend.push(' ');
+                        if paste_pend_start.is_none() {
+                            paste_pend_start = Some(Instant::now());
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        cmd_batch.push("send-key space\n".into());
+                    }
+                }
+                crate::voice::SpaceAction::Listen => {
+                    if let Some(v) = voice.as_mut() { v.start(); }
+                }
+                crate::voice::SpaceAction::Stop => {
+                    if let Some(v) = voice.as_mut() { v.stop(); }
+                }
+            }
+        };
+    }
     let mut dump_buf = String::new();
     let mut prev_dump_buf = String::new();
     let mut last_key_send_time: Option<Instant> = None;
@@ -2257,6 +2307,61 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             };
 
         cmd_batch.clear();
+
+        // ── Was the held-back space a tap or a hold? ───────────────────
+        // The key events answer this in every ordinary case; the physical key poll is for the one
+        // they cannot — a space let go while another window has focus produces no release record.
+        // Only while there is something to decide: otherwise this is a syscall every frame for
+        // the whole life of the session, to answer a question nobody asked.
+        if let Some(action) = space_talk
+            .as_mut()
+            .filter(|t| t.is_pending() || t.is_listening())
+            .map(|t| t.tick(Instant::now(), crate::platform::space_is_physically_down()))
+        {
+            apply_space_action!(action);
+        }
+
+        // ── A hold nobody could serve gives the space back ─────────────
+        // Daemon down, or no microphone. On by default means this is the experience of anyone
+        // who has not started the daemon yet, and a space that silently vanishes with nothing on
+        // screen to explain it is the worst possible first impression. Only while the key is
+        // still held: a connection to an unreachable *remote* host can take twenty seconds to
+        // fail, and a space arriving that late would land somewhere the user has moved on from.
+        if space_talk.as_ref().map_or(false, |t| t.is_listening())
+            && voice.as_ref().map_or(false, |v| v.failed_with_nothing_typed())
+        {
+            if let Some(v) = voice.as_mut() { v.stop(); }
+            if let Some(action) = space_talk.as_mut().map(|t| t.refund()) {
+                apply_space_action!(action);
+            }
+        }
+
+        // ── The waveform's own clock ───────────────────────────────────
+        // Sampled on a fixed tick rather than once per render: the meter should scroll at the same
+        // speed whether the pane is silent or pouring out build output, and a wave whose speed
+        // tracks unrelated terminal activity reads as a glitch rather than as your voice.
+        let voice_listening = voice.as_ref().map_or(false, |v| v.is_listening());
+        let mut voice_frame_due = false;
+        if voice_listening {
+            if voice_levels.is_empty() {
+                // Start at full width, at the baseline. A meter that grows in from nothing over
+                // its first second reads as the wave itself, which is a lie about what was heard.
+                voice_levels.resize(VOICE_METER_CELLS, 0.0);
+                voice_frame_due = true;
+            }
+            if last_voice_tick.elapsed() >= Duration::from_millis(50) {
+                last_voice_tick = Instant::now();
+                let level = voice.as_ref().map_or(0.0, |v| v.level());
+                voice_levels.push_back(level);
+                while voice_levels.len() > VOICE_METER_CELLS {
+                    voice_levels.pop_front();
+                }
+                voice_frame_due = true;
+            }
+        } else if !voice_levels.is_empty() {
+            voice_levels.clear();
+            voice_frame_due = true; // one more frame, to wipe the meter off the status line
+        }
 
         // ── Dictated words → the pane, as they are spoken ──────────────
         // Drained here rather than pushed from the audio thread: typing into a
@@ -2533,6 +2638,20 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                     {
                         if let Some(v) = voice.as_mut() { v.stop(); }
                     }
+                    // ── Space coming up: the press was a tap, or the phrase is over ──
+                    // The half of push-to-talk that only a Windows console can see. Everything the
+                    // space-as-talk-key design rests on is this event existing.
+                    Event::Key(key)
+                        if space_talk.is_some()
+                            && matches!(key.code, KeyCode::Char(' '))
+                            && key.kind == KeyEventKind::Release =>
+                    {
+                        let action = space_talk
+                            .as_mut()
+                            .map(|t| t.release())
+                            .unwrap_or(crate::voice::SpaceAction::Wait);
+                        apply_space_action!(action);
+                    }
                     // Escape while dictating takes the sentence back rather than leaving half of
                     // it in the prompt. The key still reaches the pane afterwards on a later press.
                     Event::Key(key)
@@ -2540,6 +2659,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             && key.kind == KeyEventKind::Press
                             && voice.as_ref().map_or(false, |v| v.is_listening()) =>
                     {
+                        if let Some(t) = space_talk.as_mut() { t.cancel(); }
                         if let Some(v) = voice.as_mut() { v.cancel(); }
                     }
                     Event::Key(mut key) if key.kind == KeyEventKind::Press || key.kind == KeyEventKind::Repeat => {
@@ -2570,6 +2690,19 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                             } else {
                                 modified_enter_press_handled = false;
                             }
+                        }
+                        // A held-back space is decided the moment any other key arrives: you do
+                        // not type the next character of a word while still holding the space
+                        // before it. Emitted first, so the pane sees the two in the order they
+                        // were pressed — and before the paste buffer below inspects its contents.
+                        if space_talk.as_ref().map_or(false, |t| t.is_pending())
+                            && !(matches!(key.code, KeyCode::Char(' ')) && key.modifiers.is_empty())
+                        {
+                            let action = space_talk
+                                .as_mut()
+                                .map(|t| t.other_key())
+                                .unwrap_or(crate::voice::SpaceAction::Wait);
+                            apply_space_action!(action);
                         }
                         // Flush pending paste buffer before processing any non-bufferable key.
                         // Bufferable keys are: plain Char, Space, Enter (if pend non-empty), Tab (if pend non-empty).
@@ -3940,6 +4073,25 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                                     command_cursor = pos;
                                 }
 
+                                // ── Space, when space is the talk key ──────────────
+                                // Reaching this arm is what makes the interception safe: every
+                                // overlay, chooser, command prompt and prefix binding has already
+                                // had its chance at this key above, so a space here is bound for
+                                // the pane as a character and nothing else. Copy mode is the one
+                                // consumer that is not visible from this side — the server owns
+                                // it, and space starts a selection there — so it is excluded by
+                                // the flag the last frame reported.
+                                KeyCode::Char(' ')
+                                    if space_talk.is_some()
+                                        && key.modifiers.is_empty()
+                                        && !client_copy_mode =>
+                                {
+                                    let action = space_talk
+                                        .as_mut()
+                                        .map(|t| t.press(Instant::now()))
+                                        .unwrap_or(crate::voice::SpaceAction::Wait);
+                                    apply_space_action!(action);
+                                }
                                 KeyCode::Char(' ') => {
                                     #[cfg(windows)]
                                     {
@@ -4911,13 +5063,13 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         // ── STEP 3: Render if we have a frame ────────────────────────────
         // Also render if selection changed (for highlight overlay) even without new frame
         // Always render when overlays are active (command prompt, rename, choosers)
-        if !got_frame && !selection_changed && !overlays_active {
+        if !got_frame && !selection_changed && !overlays_active && !voice_frame_due {
             continue;
         }
 
         // Skip parse + render when the raw JSON is identical to the previous
         // frame AND selection hasn't changed AND no overlays are active.
-        if dump_buf == prev_dump_buf && !selection_changed && !overlays_active {
+        if dump_buf == prev_dump_buf && !selection_changed && !overlays_active && !voice_frame_due {
             last_dump_time = Instant::now();
             continue;
         }
@@ -5109,6 +5261,46 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         }
         defaults_suppressed = state.defaults_suppressed;
         scroll_enter_copy_mode = state.scroll_enter_copy_mode;
+
+        // ── Push-to-talk options, as the server has them ───────────────
+        // Applied every frame, which is why nothing is rebuilt unless it actually changed: the
+        // key state lives in `space_talk`, and replacing it mid-hold would strand the microphone
+        // open with nothing left holding the key. Same reason the teardown below waits — dropping
+        // `Voice` while a phrase is in flight leaves its capture thread with no way to be told to
+        // stop, and it runs to the two-minute cutoff.
+        {
+            let phrase_in_flight = voice.as_ref().map_or(false, |v| v.is_listening());
+            let talk_key = if state.voice { crate::voice::parse_talk_key(&state.voice_key) }
+                           else { crate::voice::TalkKey::Unknown };
+
+            if state.voice {
+                let url = crate::voice::resolve_url(&state.voice_url);
+                if voice.is_none() || (url != voice_url_applied && !phrase_in_flight) {
+                    voice = Some(crate::voice::Voice::new(&url));
+                    voice_url_applied = url;
+                }
+            } else if !phrase_in_flight {
+                voice = None;
+            }
+
+            voice_key = match talk_key {
+                crate::voice::TalkKey::Key(k) => Some(k),
+                _ => None,
+            };
+            let hold = Duration::from_millis(state.voice_hold_time);
+            // Space needs a key release to be told from a tap, and no POSIX terminal delivers one.
+            match talk_key {
+                crate::voice::TalkKey::Space if cfg!(windows) => match space_talk.as_mut() {
+                    Some(t) => t.set_hold(hold),
+                    None => space_talk = Some(crate::voice::SpaceTalk::new(hold)),
+                },
+                _ => {
+                    if space_talk.as_ref().map_or(false, |t| !t.is_pending() && !t.is_listening()) {
+                        space_talk = None;
+                    }
+                }
+            }
+        }
         // Sync repeat-time from server
         repeat_time_ms = state.repeat_time;
         // Sync bold-is-bright (issue #425) into the console writer's atomic.
@@ -6101,6 +6293,45 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
                 f.render_widget(fmt0_widget, line0_area);
             } else {
                 f.render_widget(status_bar, line0_area);
+            }
+            // ── The microphone, while it is open ───────────────────────
+            // On psmux's own status line and never in the pane: the pane's content belongs to the
+            // program running in it, and dictation already writes there. This is the one thing the
+            // words appearing cannot tell you — whether the microphone is hearing *you*. Silence on
+            // screen looks identical whether the recogniser is still thinking, the socket is dead,
+            // or Windows picked the wrong input device; a bar that moves separates the last from
+            // the other two at a glance, and it is the only one of the three the user can fix.
+            //
+            // Height and colour both carry the level, the way Claude Code's own indicator does.
+            // It sits at the right end for the length of a phrase, over whatever the status format
+            // had there, and the next redraw puts that back.
+            if voice_listening && !voice_levels.is_empty() {
+                let meter_w = voice_levels.len() as u16 + 2;
+                // No line to draw on with `status off`, and a narrow pane owes its width to the
+                // status format before it owes it to us.
+                if line0_area.height > 0 && line0_area.width > meter_w {
+                    let area = Rect {
+                        x: line0_area.x + line0_area.width - meter_w,
+                        y: line0_area.y,
+                        width: meter_w,
+                        height: 1,
+                    };
+                    let mut spans: Vec<Span> = Vec::with_capacity(voice_levels.len() + 1);
+                    spans.push(Span::styled("● ", sb_base.fg(Color::Indexed(203))));
+                    for level in voice_levels.iter().copied() {
+                        let (glyph, heat) = crate::voice::meter_cell(level);
+                        // A warm ramp out of the 256-colour cube rather than truecolour: the
+                        // status bar has to look right in a terminal that has neither.
+                        let colour = match heat {
+                            0 => Color::Indexed(240), // baseline grey — listening, hearing nothing
+                            1 => Color::Indexed(178), // speech
+                            2 => Color::Indexed(214),
+                            _ => Color::Indexed(203), // peaking
+                        };
+                        spans.push(Span::styled(glyph.to_string(), sb_base.fg(colour)));
+                    }
+                    f.render_widget(Paragraph::new(Line::from(spans)).style(sb_base), area);
+                }
             }
             // Render additional status lines (index 1+) from status_format
             for line_idx in 1..status_lines {

@@ -552,6 +552,21 @@ pub struct AppState {
     /// open with the live preview pane already visible (no need to press `p`).
     /// Default: off (matches tmux which has no preview-on-by-default option).
     pub choose_tree_preview: bool,
+    /// voice: push-to-talk dictation. Hold the key, speak, release, and the words
+    /// appear in the pane you were in. Default: on — a feature you have to
+    /// remember to switch on is one you do not have.
+    pub voice: bool,
+    /// voice-key: which key to hold. `space` is the default and is special —
+    /// being a character, it is withheld until a tap can be ruled out rather
+    /// than swallowed outright. Anything else (`F9`, `insert`, …) is swallowed.
+    pub voice_key: String,
+    /// voice-hold-time: milliseconds a `space` must be held before it counts as
+    /// a hold rather than a tap. Ignored for keys that are not characters.
+    pub voice_hold_time_ms: u64,
+    /// voice-url: the daemon that holds the transcription credentials. Empty
+    /// means resolve it at the client — the machine with the microphone is not
+    /// always the machine with the server.
+    pub voice_url: String,
     pub paste_buffers: Vec<String>,
     /// Named paste buffers (HashMap<name, content>). Named buffers are separate
     /// from the positional stack and are accessed via `set-buffer -b name`.
@@ -1176,6 +1191,10 @@ impl AppState {
             mouse_selection: true,
             paste_detection: true,
             choose_tree_preview: false,
+            voice: true,
+            voice_key: "space".to_string(),
+            voice_hold_time_ms: 250,
+            voice_url: String::new(),
             paste_buffers: Vec::new(),
             named_buffers: std::collections::HashMap::new(),
             paste_next_index: 0,

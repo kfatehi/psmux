@@ -15,7 +15,7 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -31,6 +31,195 @@ pub struct VoiceStatus {
     pub listening: bool,
     pub partial: String,
     pub error: Option<String>,
+}
+
+/// The eight heights a level meter can draw in one cell.
+const METER_GLYPHS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// One column of the meter: which glyph, and how hot it is (0 quiet … 3 peaking).
+///
+/// Height and colour both carry the level, because either alone is thin. Height is hard to read
+/// at one character tall, and colour alone says nothing at a glance about the shape of a phrase —
+/// together they make a row of cells read as a waveform rather than as a progress bar.
+/// The lowest glyph is a baseline rather than a blank: a meter that empties to nothing looks
+/// switched off, and "listening but hearing silence" is exactly the state worth showing.
+pub fn meter_cell(level: f32) -> (char, u8) {
+    let idx = ((level.clamp(0.0, 1.0) * 8.0) as usize).min(7);
+    let heat = match idx {
+        0..=1 => 0,
+        2..=4 => 1,
+        5..=6 => 2,
+        _ => 3,
+    };
+    (METER_GLYPHS[idx], heat)
+}
+
+/// Which key `voice-key` names.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TalkKey {
+    /// Space — withheld and decided rather than swallowed, because it is a character.
+    Space,
+    /// A key a pane never needs, swallowed outright.
+    Key(crossterm::event::KeyCode),
+    /// Not a key we can hold. Push-to-talk is off rather than bound to something surprising.
+    Unknown,
+}
+
+/// Read `voice-key`. Case-insensitive; unknown names disable rather than guess.
+pub fn parse_talk_key(name: &str) -> TalkKey {
+    use crossterm::event::KeyCode;
+    match name.trim().to_ascii_uppercase().as_str() {
+        "SPACE" => TalkKey::Space,
+        "F1" => TalkKey::Key(KeyCode::F(1)), "F2" => TalkKey::Key(KeyCode::F(2)),
+        "F3" => TalkKey::Key(KeyCode::F(3)), "F4" => TalkKey::Key(KeyCode::F(4)),
+        "F5" => TalkKey::Key(KeyCode::F(5)), "F6" => TalkKey::Key(KeyCode::F(6)),
+        "F7" => TalkKey::Key(KeyCode::F(7)), "F8" => TalkKey::Key(KeyCode::F(8)),
+        "F9" => TalkKey::Key(KeyCode::F(9)), "F10" => TalkKey::Key(KeyCode::F(10)),
+        "F11" => TalkKey::Key(KeyCode::F(11)), "F12" => TalkKey::Key(KeyCode::F(12)),
+        "INSERT" => TalkKey::Key(KeyCode::Insert),
+        "SCROLLLOCK" => TalkKey::Key(KeyCode::ScrollLock),
+        _ => TalkKey::Unknown,
+    }
+}
+
+/// What the caller should do about a space bar event.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpaceAction {
+    /// Nothing yet — the press is undecided, or the event was a repeat to be swallowed.
+    Wait,
+    /// It was a tap. Type the space into the pane, now.
+    TypeSpace,
+    /// It was a hold. Open the microphone; the space is never sent.
+    Listen,
+    /// The hold is over. Close the microphone.
+    Stop,
+}
+
+/// Space as the talk key: telling a tap from a hold.
+///
+/// Space is what the hand expects and what Claude Code's own voice input uses, and it is the one
+/// key that cannot simply be swallowed, because it is also a character. So a press is held back
+/// until it is known which it was:
+///
+///   another key arrives → a tap. Type the space, then that key.
+///   the key comes up    → a tap. Type the space.
+///   the threshold passes, or the key auto-repeats → a hold. The space is dropped entirely.
+///
+/// Claude Code types the space and deletes it afterwards, because a raw terminal receives no key
+/// release — a held space arrives as a stream of identical bytes and there is nothing else to go
+/// on. A Windows console *does* report release, so nothing here needs undoing: the space that
+/// would have to be rubbed out is never sent. That matters most in the panes that are not text
+/// prompts, where a stray space pages a file or toggles a selection and a backspace does not put
+/// it back.
+///
+/// The cost is that a tapped space is late by however long it took to rule out a hold. Bounded by
+/// the threshold, and in practice invisible: typing the next character releases it immediately, so
+/// the only space ever actually delayed is one at the end of a word followed by a pause — which is
+/// a moment the user is already pausing.
+pub struct SpaceTalk {
+    hold: Duration,
+    /// When the undecided press happened.
+    pending: Option<Instant>,
+    listening: bool,
+}
+
+impl SpaceTalk {
+    pub fn new(hold: Duration) -> Self {
+        Self { hold, pending: None, listening: false }
+    }
+
+    /// True while a space has been seen and withheld — the caller must not let the pane have it.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// `voice-hold-time` changed under us. Applied to the next press, not the one in flight.
+    pub fn set_hold(&mut self, hold: Duration) {
+        self.hold = hold;
+    }
+
+    /// The hold could not be served — no daemon, no microphone — so the key falls back to being a
+    /// key and the swallowed space is owed back.
+    ///
+    /// A feature that is on by default cannot cost a character when it is unavailable. Without
+    /// this, holding space with the daemon down silently eats it: the space never reaches the
+    /// pane, no words arrive to replace it, and nothing on screen explains where it went.
+    pub fn refund(&mut self) -> SpaceAction {
+        self.listening = false;
+        self.pending = None;
+        SpaceAction::TypeSpace
+    }
+
+    pub fn is_listening(&self) -> bool {
+        self.listening
+    }
+
+    pub fn press(&mut self, now: Instant) -> SpaceAction {
+        if self.listening {
+            // Auto-repeat while the microphone is open. Swallowed; otherwise the pane fills with
+            // spaces for as long as you talk.
+            SpaceAction::Wait
+        } else if self.pending.take().is_some() {
+            // A second press with the first still undecided can only be auto-repeat — a deliberate
+            // double space releases in between — so it is proof of a hold on its own, and on a
+            // machine set to a short repeat delay it arrives before our own timer fires.
+            self.listening = true;
+            SpaceAction::Listen
+        } else {
+            self.pending = Some(now);
+            SpaceAction::Wait
+        }
+    }
+
+    pub fn release(&mut self) -> SpaceAction {
+        if self.listening {
+            self.listening = false;
+            return SpaceAction::Stop;
+        }
+        if self.pending.take().is_some() {
+            return SpaceAction::TypeSpace;
+        }
+        SpaceAction::Wait
+    }
+
+    /// Any other key. You do not type the next character of a word while still holding the space
+    /// before it, so this settles an undecided press as a tap.
+    pub fn other_key(&mut self) -> SpaceAction {
+        if self.pending.take().is_some() {
+            SpaceAction::TypeSpace
+        } else {
+            SpaceAction::Wait
+        }
+    }
+
+    /// Called every loop iteration. `down` is the physical key, which the key events cannot always
+    /// answer for: a space let go while another window has focus produces no release record at
+    /// all, and without this the microphone would stay open until its own two-minute cutoff with
+    /// nothing on screen to say why.
+    pub fn tick(&mut self, now: Instant, down: bool) -> SpaceAction {
+        if let Some(pressed_at) = self.pending {
+            if !down {
+                self.pending = None;
+                return SpaceAction::TypeSpace;
+            }
+            if now.duration_since(pressed_at) >= self.hold {
+                self.pending = None;
+                self.listening = true;
+                return SpaceAction::Listen;
+            }
+        }
+        if self.listening && !down {
+            self.listening = false;
+            return SpaceAction::Stop;
+        }
+        SpaceAction::Wait
+    }
+
+    /// The phrase was abandoned (Escape). Nothing is owed to the pane.
+    pub fn cancel(&mut self) {
+        self.pending = None;
+        self.listening = false;
+    }
 }
 
 /// An edit to the pane's input line.
@@ -98,26 +287,57 @@ pub struct Voice {
     ledger: Arc<Mutex<Ledger>>,
     /// Set when the recogniser has sent its last word for this phrase.
     settled: Arc<AtomicBool>,
+    /// How loud the last audio frame was, 0.0–1.0, for the meter.
+    level: Arc<AtomicU32>,
+}
+
+/// Where the daemon is, when the `voice-url` option does not say.
+///
+/// `CCV_URL` is not psmux configuration — it is the variable the claude-code-voice hooks already
+/// read to find the machine with the speakers, and a session that has one usually wants the
+/// microphone pointed at the same place. Consulted only as a fallback, so the option always wins.
+pub fn resolve_url(configured: &str) -> String {
+    if !configured.trim().is_empty() {
+        return configured.trim().to_string();
+    }
+    std::env::var("CCV_URL")
+        .ok()
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:8765".to_string())
 }
 
 impl Voice {
-    /// `url` is the daemon, e.g. `http://127.0.0.1:8765`. Unset means the feature is off entirely —
-    /// no microphone is opened, no thread is spawned.
-    pub fn from_env() -> Option<Self> {
-        let url = std::env::var("CCV_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
-        std::env::var("PSMUX_VOICE").ok().filter(|v| v != "off")?;
-        Some(Self {
-            url,
+    /// `url` is the daemon, e.g. `http://127.0.0.1:8765`.
+    ///
+    /// Nothing is opened here: no microphone, no socket, no thread. Constructing one is cheap
+    /// enough that the client rebuilds it when `voice-url` changes rather than mutating it.
+    pub fn new(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            // The one thing still read from the environment, deliberately: a shared secret in a
+            // config file that `show-options` prints back is worse than one in the environment.
             token: std::env::var("CCV_TOKEN").ok().filter(|t| !t.is_empty()),
             status: Arc::new(Mutex::new(VoiceStatus::default())),
             holding: Arc::new(AtomicBool::new(false)),
             ledger: Arc::new(Mutex::new(Ledger::default())),
             settled: Arc::new(AtomicBool::new(true)),
-        })
+            level: Arc::new(AtomicU32::new(0)),
+        }
     }
 
     pub fn status(&self) -> VoiceStatus {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// Loudness of the audio arriving right now, 0.0 (silence) to 1.0 (clipping).
+    ///
+    /// Proof that the microphone is hearing *you*, which is the one thing the words appearing in
+    /// the pane cannot show: a partial that never arrives looks the same whether the recogniser is
+    /// thinking, the socket is dead, or the wrong input device is selected. A bar that moves when
+    /// you speak separates the last case from the other two instantly, and it is the only failure
+    /// of the three the user can fix themselves.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
     }
 
     pub fn is_listening(&self) -> bool {
@@ -141,6 +361,7 @@ impl Voice {
             *ledger = Ledger::default();
         }
         self.settled.store(false, Ordering::SeqCst);
+        self.level.store(0, Ordering::Relaxed);
 
         let url = self.url.clone();
         let token = self.token.clone();
@@ -148,20 +369,26 @@ impl Voice {
         let holding = Arc::clone(&self.holding);
         let ledger = Arc::clone(&self.ledger);
         let settled = Arc::clone(&self.settled);
+        let level = Arc::clone(&self.level);
 
         // A recorded phrase can stand in for the microphone, which is what lets the whole live
         // path — start, the reader thread, the ledger, take_edits — be exercised without a person
         // holding a key. The client calls exactly these functions.
+        //
+        // The last environment variable here, and deliberately not an option: it exists to make a
+        // test possible, not to configure anything, and a `set -g` for it would put a debugging
+        // hook in `show-options` next to the settings people actually mean to change.
         let recorded = std::env::var("PSMUX_VOICE_FILE").ok().and_then(|p| std::fs::read(p).ok());
 
         thread::spawn(move || {
-            if let Err(err) = run_phrase_with(&url, token.as_deref(), &status, &holding, &ledger, &settled, recorded) {
+            if let Err(err) = run_phrase_with(&url, token.as_deref(), &status, &holding, &ledger, &settled, &level, recorded) {
                 if let Ok(mut s) = status.lock() {
                     s.listening = false;
                     s.error = Some(err.clone());
                 }
                 settled.store(true, Ordering::SeqCst);
             }
+            level.store(0, Ordering::Relaxed);
         });
     }
 
@@ -182,9 +409,18 @@ impl Voice {
         self.settled.load(Ordering::SeqCst)
     }
 
+    /// The phrase went wrong and put nothing in the pane — daemon down, no microphone, socket
+    /// refused. Distinct from an error that arrives mid-sentence, which leaves words behind that
+    /// the user watched appear and can edit.
+    pub fn failed_with_nothing_typed(&self) -> bool {
+        let errored = self.status.lock().map(|s| s.error.is_some()).unwrap_or(false);
+        errored && self.ledger.lock().map(|l| l.inserted.is_empty()).unwrap_or(false)
+    }
+
     /// Abandon the phrase: stop listening and take back every character we typed.
     pub fn cancel(&mut self) {
         self.holding.store(false, Ordering::SeqCst);
+        self.level.store(0, Ordering::Relaxed);
         if let Ok(mut ledger) = self.ledger.lock() {
             ledger.withdraw();
         }
@@ -205,6 +441,7 @@ impl Voice {
             return;
         }
         self.holding.store(false, Ordering::SeqCst);
+        self.level.store(0, Ordering::Relaxed);
         if let Ok(mut s) = self.status.lock() {
             s.listening = false;
         }
@@ -218,7 +455,7 @@ impl Voice {
 /// the chunked upload, the NDJSON parse, and the ledger's mind-changing. When dictation misbehaves,
 /// this says whether the fault is in the audio or in the wire.
 pub fn selftest(path: &str) -> i32 {
-    let url = std::env::var("CCV_URL").unwrap_or_else(|_| "http://127.0.0.1:8765".to_string());
+    let url = resolve_url("");
     let audio = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -233,14 +470,7 @@ pub fn selftest(path: &str) -> i32 {
     // Drive the same calls the input loop makes — start(), take_edits(), stop() — with the file
     // standing in for the microphone. Testing the internals proved the wire and still let a broken
     // public path ship, so this one goes through the front door.
-    std::env::set_var("PSMUX_VOICE", "on");
-    let mut voice = match Voice::from_env() {
-        Some(v) => v,
-        None => {
-            eprintln!("voice is disabled");
-            return 1;
-        }
-    };
+    let mut voice = Voice::new(&url);
     voice.start();
 
     let mut typed = String::new();
@@ -276,17 +506,6 @@ final: {typed}");
 }
 
 /// One phrase, start to finish: microphone open, audio out, text back.
-fn run_phrase(
-    url: &str,
-    token: Option<&str>,
-    status: &Arc<Mutex<VoiceStatus>>,
-    holding: &Arc<AtomicBool>,
-    ledger: &Arc<Mutex<Ledger>>,
-    settled: &Arc<AtomicBool>,
-) -> Result<(), String> {
-    run_phrase_with(url, token, status, holding, ledger, settled, None)
-}
-
 fn run_phrase_with(
     url: &str,
     token: Option<&str>,
@@ -294,6 +513,7 @@ fn run_phrase_with(
     holding: &Arc<AtomicBool>,
     ledger: &Arc<Mutex<Ledger>>,
     settled: &Arc<AtomicBool>,
+    level: &Arc<AtomicU32>,
     recorded: Option<Vec<u8>>,
 ) -> Result<(), String> {
     let (host, port, path) = split_url(url)?;
@@ -377,11 +597,16 @@ fn run_phrase_with(
         // pause, and a file poured in at disk speed is a different signal entirely.
         Some(pcm) => {
             for frame in pcm.chunks(3200) {
+                let samples: Vec<f32> = frame
+                    .chunks_exact(2)
+                    .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / i16::MAX as f32)
+                    .collect();
+                publish_level(level, &samples);
                 write_chunk(&mut writer, frame)?;
                 thread::sleep(Duration::from_millis(100));
             }
         }
-        None => stream_microphone(&mut writer, holding)?,
+        None => stream_microphone(&mut writer, holding, level)?,
     }
 
     // Zero-length chunk: "that is all the audio". The daemon then waits for the recogniser's tail
@@ -391,8 +616,34 @@ fn run_phrase_with(
     Ok(())
 }
 
+/// How loud a frame is, on a scale the eye can read: 0.0 at silence, 1.0 at clipping.
+///
+/// Written from the audio callback, so it may not allocate, block, or take a lock — hence a bare
+/// atomic rather than a field on the status mutex the rest of this file uses.
+///
+/// Two shaping decisions, both because a linear meter of speech is a flat line at the bottom of
+/// the scale. Loudness is mapped in dB across -55..-8, which is where conversational speech
+/// actually sits; and the fall is smoothed while the rise is not, so a syllable jumps the bar
+/// immediately and the gaps between words do not strobe it.
+fn publish_level(level: &AtomicU32, mono: &[f32]) {
+    if mono.is_empty() {
+        return;
+    }
+    let rms = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+    let db = 20.0 * rms.max(1e-6).log10();
+    let scaled = ((db + 55.0) / 47.0).clamp(0.0, 1.0);
+
+    let prev = f32::from_bits(level.load(Ordering::Relaxed));
+    let next = if scaled > prev { scaled } else { prev * 0.7 + scaled * 0.3 };
+    level.store(next.to_bits(), Ordering::Relaxed);
+}
+
 /// Open the default input device and write frames until the key comes up.
-fn stream_microphone(writer: &mut TcpStream, holding: &Arc<AtomicBool>) -> Result<(), String> {
+fn stream_microphone(
+    writer: &mut TcpStream,
+    holding: &Arc<AtomicBool>,
+    level: &Arc<AtomicU32>,
+) -> Result<(), String> {
     let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| "no microphone".to_string())?;
@@ -408,11 +659,17 @@ fn stream_microphone(writer: &mut TcpStream, holding: &Arc<AtomicBool>) -> Resul
     // Convert to mono 16 kHz here and hand whole frames to the socket thread.
     let build = |tx: Sender<Vec<i16>>| {
         let err_fn = |_| {};
+        // The meter is fed from here rather than from the socket thread so it moves with the
+        // microphone, not with the upload: a stalled connection should leave the bar dancing and
+        // the words absent, which is a different picture from a dead input device.
+        let lvl_f32 = Arc::clone(level);
+        let lvl_i16 = Arc::clone(level);
         match config.sample_format() {
             cpal::SampleFormat::F32 => device.build_input_stream(
                 &config.clone().into(),
                 move |data: &[f32], _: &_| {
                     let mono = downmix_f32(data, channels);
+                    publish_level(&lvl_f32, &mono);
                     let _ = tx.send(resample(&mono, rate));
                 },
                 err_fn,
@@ -422,6 +679,7 @@ fn stream_microphone(writer: &mut TcpStream, holding: &Arc<AtomicBool>) -> Resul
                 &config.clone().into(),
                 move |data: &[i16], _: &_| {
                     let mono: Vec<f32> = downmix_i16(data, channels);
+                    publish_level(&lvl_i16, &mono);
                     let _ = tx.send(resample(&mono, rate));
                 },
                 err_fn,
@@ -452,7 +710,29 @@ fn stream_microphone(writer: &mut TcpStream, holding: &Arc<AtomicBool>) -> Resul
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    drop(stream); // closes the microphone: nothing is captured after the key comes up
+    // Close the microphone first — nothing new is captured after the key comes up — and only THEN
+    // drain what it already handed over.
+    //
+    // The loop above exits the instant `holding` clears, which is the instant the key is released.
+    // But the audio callback runs on its own thread and has already pushed frames into the channel
+    // that nobody has read yet: the last ~100ms of speech, sitting in a queue, thrown away when this
+    // function returned. That is the last word of every phrase — "over the lazy" with no "dog", and
+    // "Was I supp" for a sentence that kept going.
+    //
+    // Dropping the stream before draining is what makes this terminate: the sender goes with it, so
+    // the channel reports Disconnected once it is empty instead of blocking for more.
+    drop(stream);
+    while let Ok(samples) = rx.recv() {
+        if samples.is_empty() {
+            continue;
+        }
+        let mut bytes = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        write_chunk(writer, &bytes)?;
+    }
+    level.store(0, Ordering::Relaxed);
     Ok(())
 }
 
@@ -614,6 +894,180 @@ mod tests {
         ledger.queue.clear();
         ledger.revise("steady");
         assert!(ledger.queue.is_empty(), "a repeated partial must not flicker the line");
+    }
+
+    fn talk() -> SpaceTalk {
+        SpaceTalk::new(Duration::from_millis(250))
+    }
+
+    #[test]
+    fn voice_key_names_are_read_case_insensitively() {
+        use crossterm::event::KeyCode;
+        assert_eq!(parse_talk_key("space"), TalkKey::Space);
+        assert_eq!(parse_talk_key("  SPACE "), TalkKey::Space);
+        assert_eq!(parse_talk_key("f9"), TalkKey::Key(KeyCode::F(9)));
+        // An unreadable name turns push-to-talk off rather than binding something surprising —
+        // a key that opens a microphone is not one to guess at.
+        assert_eq!(parse_talk_key("banana"), TalkKey::Unknown);
+        assert_eq!(parse_talk_key(""), TalkKey::Unknown);
+    }
+
+    #[test]
+    fn the_configured_url_wins_over_the_environment() {
+        assert_eq!(resolve_url("http://box.local:9000"), "http://box.local:9000");
+        assert_eq!(resolve_url("  http://box.local:9000  "), "http://box.local:9000");
+    }
+
+    #[test]
+    fn a_hold_nobody_could_serve_hands_the_space_back() {
+        // Daemon down. The space was swallowed on the way in, so it has to be paid back, or
+        // holding space on a machine with no daemon silently eats a character.
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        t.tick(now + Duration::from_millis(300), true);
+        assert!(t.is_listening());
+        assert_eq!(t.refund(), SpaceAction::TypeSpace);
+        assert!(!t.is_listening() && !t.is_pending());
+        assert_eq!(t.release(), SpaceAction::Wait, "and the release must not pay it twice");
+    }
+
+    #[test]
+    fn changing_the_hold_time_does_not_disturb_a_press_in_flight() {
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        t.set_hold(Duration::from_millis(600));
+        assert!(t.is_pending(), "the undecided press must survive the option landing");
+        assert_eq!(t.tick(now + Duration::from_millis(300), true), SpaceAction::Wait);
+        assert_eq!(t.tick(now + Duration::from_millis(600), true), SpaceAction::Listen);
+    }
+
+    #[test]
+    fn a_tapped_space_still_types_a_space() {
+        let mut t = talk();
+        assert_eq!(t.press(Instant::now()), SpaceAction::Wait, "nothing may reach the pane yet");
+        assert_eq!(t.release(), SpaceAction::TypeSpace);
+        assert!(!t.is_listening());
+    }
+
+    #[test]
+    fn typing_the_next_letter_settles_the_space_immediately() {
+        // The whole reason the delay is invisible in practice: "a b" does not wait 250ms for its
+        // space, because pressing 'b' proves the space was a tap.
+        let mut t = talk();
+        t.press(Instant::now());
+        assert_eq!(t.other_key(), SpaceAction::TypeSpace);
+        assert!(!t.is_pending());
+        assert_eq!(t.release(), SpaceAction::Wait, "and the release must not type a second one");
+    }
+
+    #[test]
+    fn holding_past_the_threshold_opens_the_microphone_and_eats_the_space() {
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        assert_eq!(t.tick(now + Duration::from_millis(200), true), SpaceAction::Wait);
+        assert_eq!(t.tick(now + Duration::from_millis(250), true), SpaceAction::Listen);
+        assert!(t.is_listening());
+        // The space is gone for good — there is nothing to rub out of the pane afterwards.
+        assert_eq!(t.release(), SpaceAction::Stop);
+        assert!(!t.is_listening());
+    }
+
+    #[test]
+    fn a_deliberate_double_space_types_two_spaces() {
+        // The one thing that must not be mistaken for auto-repeat: two taps in quick succession.
+        // They are distinguishable because a real tap releases in between, and a repeat does not.
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        assert_eq!(t.release(), SpaceAction::TypeSpace);
+        t.press(now + Duration::from_millis(120));
+        assert_eq!(t.release(), SpaceAction::TypeSpace);
+        assert!(!t.is_listening());
+    }
+
+    #[test]
+    fn an_auto_repeat_is_proof_of_a_hold_on_its_own() {
+        // A machine set to a 250ms repeat delay repeats before our own timer fires. Treating the
+        // repeat as a second tap would type two spaces and never listen.
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        assert_eq!(t.press(now + Duration::from_millis(240)), SpaceAction::Listen);
+        assert_eq!(t.press(now + Duration::from_millis(270)), SpaceAction::Wait, "and later repeats are swallowed");
+    }
+
+    #[test]
+    fn a_release_missed_while_another_window_had_focus_still_ends_the_phrase() {
+        // Alt-tab away mid-phrase and let go: no release record ever arrives. Without the physical
+        // key poll the microphone stays open until the two-minute cutoff.
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        t.tick(now + Duration::from_millis(300), true);
+        assert!(t.is_listening());
+        assert_eq!(t.tick(now + Duration::from_millis(400), false), SpaceAction::Stop);
+        assert!(!t.is_listening());
+    }
+
+    #[test]
+    fn a_press_whose_release_was_missed_is_typed_rather_than_swallowed() {
+        // The same lost-focus case, but before the threshold: it was a tap, and the space is owed.
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        assert_eq!(t.tick(now + Duration::from_millis(50), false), SpaceAction::TypeSpace);
+        assert!(!t.is_pending() && !t.is_listening());
+    }
+
+    #[test]
+    fn escaping_a_phrase_owes_the_pane_nothing() {
+        let now = Instant::now();
+        let mut t = talk();
+        t.press(now);
+        t.tick(now + Duration::from_millis(300), true);
+        t.cancel();
+        assert_eq!(t.release(), SpaceAction::Wait, "a cancelled phrase must not leave a space behind");
+    }
+
+    #[test]
+    fn the_meter_never_empties_to_a_blank_cell() {
+        // "Listening, hearing nothing" and "not listening" must not look the same.
+        assert_eq!(meter_cell(0.0), ('▁', 0));
+        assert_eq!(meter_cell(1.0), ('█', 3));
+        assert_eq!(meter_cell(2.0), ('█', 3), "a clipping frame must not index past the last glyph");
+        let (glyph, heat) = meter_cell(0.5);
+        assert_eq!(glyph, '▅');
+        assert_eq!(heat, 1);
+    }
+
+    #[test]
+    fn silence_reads_at_the_bottom_of_the_meter_and_speech_does_not() {
+        let quiet = AtomicU32::new(0);
+        publish_level(&quiet, &[0.0; 512]);
+        assert_eq!(f32::from_bits(quiet.load(Ordering::Relaxed)), 0.0);
+
+        // A conversational -26 dBFS has to land somewhere the eye can see it. A linear meter puts
+        // it at 0.05 — indistinguishable from silence, which is the whole reason for the dB map.
+        let speech = AtomicU32::new(0);
+        publish_level(&speech, &[0.05; 512]);
+        let v = f32::from_bits(speech.load(Ordering::Relaxed));
+        assert!(v > 0.5 && v < 0.8, "speech should sit in the middle of the meter, got {v}");
+    }
+
+    #[test]
+    fn the_meter_jumps_on_a_syllable_and_eases_back_down() {
+        // Asymmetric on purpose: gaps between words are shorter than the eye's flicker threshold,
+        // so a symmetric meter strobes rather than reads.
+        let level = AtomicU32::new(0);
+        publish_level(&level, &[0.3; 512]);
+        let loud = f32::from_bits(level.load(Ordering::Relaxed));
+
+        publish_level(&level, &[0.0; 512]);
+        let after_one_gap = f32::from_bits(level.load(Ordering::Relaxed));
+        assert!(after_one_gap > 0.0 && after_one_gap < loud, "fall must be gradual, got {after_one_gap}");
     }
 
     #[test]

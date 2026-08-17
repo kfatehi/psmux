@@ -225,6 +225,28 @@ pub(crate) fn append_extra_style_json(buf: &mut String, app: &AppState) {
     buf.push('}');
 }
 
+/// Push-to-talk settings, appended to the render-state JSON.
+///
+/// The client owns the microphone and the key, but the *options* live here, because `set -g` is a
+/// server command and the config file is read once, by the server. So they travel the same road
+/// every other client-side option does — appended to the already-built object rather than threaded
+/// through the giant format string, the way `append_extra_style_json` and `clock_colour` do.
+///
+/// No token is sent. A shared secret in a file that `show-options` prints back is worse than one
+/// in the environment, and the daemon exempts loopback callers from it anyway.
+pub(crate) fn append_voice_json(buf: &mut String, app: &AppState) {
+    if !buf.ends_with('}') { return; }
+    buf.pop();
+    let _ = std::fmt::Write::write_fmt(buf, format_args!(
+        ",\"voice\":{},\"voice_key\":\"{}\",\"voice_hold_time\":{},\"voice_url\":\"{}\"",
+        app.voice,
+        json_escape_string(&app.voice_key),
+        app.voice_hold_time_ms,
+        json_escape_string(&app.voice_url),
+    ));
+    buf.push('}');
+}
+
 /// Build windows JSON with pre-expanded tab_text for each window.
 /// The tab_text is the fully expanded window-status-format / window-status-current-format.
 pub(crate) fn list_windows_json_with_tabs(app: &AppState) -> io::Result<String> {

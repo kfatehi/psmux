@@ -1025,6 +1025,10 @@ pub fn parse_option_value(app: &mut AppState, key: &str, value: &str, _is_global
         "pwsh-mouse-selection" => app.pwsh_mouse_selection = matches!(value, "on" | "true" | "1" | "yes"),
         "mouse-selection" => app.mouse_selection = matches!(value, "on" | "true" | "1" | "yes"),
         "paste-detection" => app.paste_detection = matches!(value, "on" | "true" | "1" | "yes"),
+        "voice" => app.voice = matches!(value, "on" | "true" | "1" | "yes"),
+        "voice-key" => app.voice_key = value.to_string(),
+        "voice-hold-time" => if let Ok(ms) = value.parse::<u64>() { app.voice_hold_time_ms = ms },
+        "voice-url" => app.voice_url = value.to_string(),
         "choose-tree-preview" => app.choose_tree_preview = matches!(value, "on" | "true" | "1" | "yes"),
         "bold-is-bright" => {
             app.bold_is_bright = matches!(value, "on" | "true" | "1" | "yes");
@@ -2388,6 +2392,10 @@ mod tests_issue425_bold_is_bright_option;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue459_hook_accumulation.rs"]
 mod tests_issue459_hook_accumulation;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_voice_options.rs"]
+mod tests_voice_options;
 
 #[cfg(test)]
 #[path = "../tests-rs/test_issue488_pageup_defaults.rs"]

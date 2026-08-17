@@ -67,6 +67,10 @@ pub(crate) fn get_option_value(app: &AppState, name: &str) -> String {
         "pwsh-mouse-selection" => if app.pwsh_mouse_selection { "on".into() } else { "off".into() },
         "mouse-selection" => if app.mouse_selection { "on".into() } else { "off".into() },
         "paste-detection" => if app.paste_detection { "on".into() } else { "off".into() },
+        "voice" => if app.voice { "on".into() } else { "off".into() },
+        "voice-key" => app.voice_key.clone(),
+        "voice-hold-time" => app.voice_hold_time_ms.to_string(),
+        "voice-url" => app.voice_url.clone(),
         "choose-tree-preview" => if app.choose_tree_preview { "on".into() } else { "off".into() },
         "status" => {
             if !app.status_visible { "off".into() }
@@ -351,6 +355,10 @@ pub(crate) fn apply_set_option(app: &mut AppState, option: &str, value: &str, _q
         "mouse-selection" => { app.mouse_selection = matches!(value, "on" | "true" | "1" | "yes"); }
         "paste-detection" => { app.paste_detection = matches!(value, "on" | "true" | "1" | "yes"); }
         "choose-tree-preview" => { app.choose_tree_preview = matches!(value, "on" | "true" | "1" | "yes"); }
+        "voice" => { app.voice = matches!(value, "on" | "true" | "1" | "yes"); }
+        "voice-key" => { app.voice_key = value.to_string(); }
+        "voice-hold-time" => { if let Ok(ms) = value.parse::<u64>() { app.voice_hold_time_ms = ms; } }
+        "voice-url" => { app.voice_url = value.to_string(); }
         "prefix" => {
             if let Some(kc) = parse_key_string(value) {
                 app.prefix_key = kc;

@@ -4076,6 +4076,28 @@ pub fn augment_enter_shift(key: &mut crossterm::event::KeyEvent) {
 // engine instead of reaching psmux as raw key events.  We suppress the
 // IME while in prefix mode and restore it afterwards.
 
+/// Is the space bar physically held down right now?
+///
+/// The console's key events are the authority on a held space, and this is the backstop for the
+/// one case they cannot cover: releasing the key while another window has focus produces no
+/// release record at all.  Push-to-talk would hold the microphone open until its own timeout with
+/// nothing on screen to explain why.  `GetAsyncKeyState` reads the physical keyboard rather than
+/// this console's input queue, so it answers correctly even when psmux is not the focused window.
+#[cfg(windows)]
+pub fn space_is_physically_down() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vKey: i32) -> i16;
+    }
+    const VK_SPACE: i32 = 0x20;
+    unsafe { GetAsyncKeyState(VK_SPACE) < 0 }
+}
+
+#[cfg(not(windows))]
+pub fn space_is_physically_down() -> bool {
+    false
+}
+
 /// Disable the IME on the console window.  Returns `true` if the IME was
 /// previously open (so the caller knows whether to restore it later).
 #[cfg(windows)]
