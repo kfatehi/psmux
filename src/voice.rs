@@ -25,6 +25,13 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 const TARGET_RATE: u32 = 16_000;
 
+/// How long capture continues after the key comes up.
+///
+/// Long enough to catch the tail of the word you were still saying as you released, and the audio the
+/// device had not handed over yet; short enough that nobody would describe it as recording after you
+/// let go. The microphone still closes on this side of a blink.
+const GRACE_MS: u64 = 400;
+
 /// What the status line needs to know, and nothing more.
 #[derive(Clone, Default)]
 pub struct VoiceStatus {
@@ -694,7 +701,26 @@ fn stream_microphone(
     stream.play().map_err(|e| e.to_string())?;
 
     let deadline = Instant::now() + Duration::from_secs(120); // a key held by a cat is not a phrase
-    while holding.load(Ordering::SeqCst) && Instant::now() < deadline {
+    // Keep recording for a moment after the key comes up.
+    //
+    // You release as you finish the word, not after it: the last syllable is still being spoken while
+    // the key is travelling, and the capture device is holding audio it has not handed over yet.
+    // Stopping on the release edge loses both, which is why "the lazy dog" arrived as "the lazy".
+    //
+    // Measured, and it is not a guess about decoders: the one phrase in a run that came back whole
+    // had 2.59s of audio where the failures had 2.08s — the SAME sentence. Appending 600ms of silence
+    // on the daemon side did nothing (Soniox ingested it — its finalize latency tripled — and the
+    // transcript was still short), which is what proves the words were never captured rather than
+    // never decoded. Silence cannot stand in for audio that does not exist.
+    let mut grace_until: Option<Instant> = None;
+    while Instant::now() < deadline {
+        if !holding.load(Ordering::SeqCst) {
+            match grace_until {
+                None => grace_until = Some(Instant::now() + Duration::from_millis(GRACE_MS)),
+                Some(until) if Instant::now() >= until => break,
+                Some(_) => {}
+            }
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(samples) => {
                 if samples.is_empty() {
